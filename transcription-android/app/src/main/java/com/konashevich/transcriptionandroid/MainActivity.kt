@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -100,6 +101,11 @@ class MainActivity : ComponentActivity() {
 
         val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         val uris = extractAudioUris(intent)
+        Log.i(
+            PRESS_SCRIBE_LOG,
+            "incoming intent action=${intent.action} uris=${uris.size} " +
+                "fresh=$isFreshLaunch history=$fromHistory newIntent=$fromNewIntent",
+        )
 
         // Config change / history restore: do not re-import. Only clear the queue when
         // this restore still carries a share payload (a real replay), not on plain rotation.
@@ -128,6 +134,7 @@ class MainActivity : ComponentActivity() {
             now - lastAt in 0 until SHARE_DEDUPE_WINDOW_MS
 
         if (recentDuplicate) {
+            Log.i(PRESS_SCRIBE_LOG, "share ignored as recent duplicate")
             viewModel.clearPendingSharedImports()
             consumeHandledShareIntent(intent)
             return
@@ -252,27 +259,57 @@ class MainActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     private fun extractAudioUris(intent: Intent?): List<Uri> {
-        return when (intent?.action) {
-            Intent.ACTION_SEND -> {
-                listOfNotNull(
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                    } else {
-                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                    },
-                )
-            }
+        if (intent == null) {
+            return emptyList()
+        }
 
-            Intent.ACTION_SEND_MULTIPLE -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
-                } else {
-                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
-                }
-            }
-
+        val direct = when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(intent.streamUri())
+            Intent.ACTION_SEND_MULTIPLE -> intent.streamUris()
+            Intent.ACTION_VIEW -> listOfNotNull(intent.data)
             else -> emptyList()
         }
+        if (direct.isNotEmpty()) {
+            return direct
+        }
+
+        // Some recorders attach the file only as ClipData, or as the intent data URI.
+        val clipUris = intent.clipData?.let { clip ->
+            List(clip.itemCount) { index -> clip.getItemAt(index).uri }
+        }.orEmpty().filterNotNull()
+        if (clipUris.isNotEmpty() && isAudioShareAction(intent.action)) {
+            return clipUris
+        }
+
+        return if (isAudioShareAction(intent.action)) {
+            listOfNotNull(intent.data)
+        } else {
+            emptyList()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun Intent.streamUri(): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun Intent.streamUris(): List<Uri> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+        } else {
+            getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+        }
+    }
+
+    private fun isAudioShareAction(action: String?): Boolean {
+        return action == Intent.ACTION_SEND ||
+            action == Intent.ACTION_SEND_MULTIPLE ||
+            action == Intent.ACTION_VIEW
     }
 
     companion object {

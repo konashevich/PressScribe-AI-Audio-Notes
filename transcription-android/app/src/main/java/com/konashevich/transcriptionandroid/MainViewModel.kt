@@ -3,6 +3,7 @@ package com.konashevich.pressscribe
 import android.app.Application
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -27,9 +28,11 @@ import com.konashevich.pressscribe.data.ThemeMode
 import com.konashevich.pressscribe.data.TranscriptionService
 import com.konashevich.pressscribe.data.VolumeButtonMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,7 +40,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -97,16 +99,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var transcriptionJob: Job? = null
     private var transcriptionGeneration: Int = 0
     private var transcriptionTargetPath: String? = null
+    /** Completed with the first DataStore snapshot. Share must not read the key before this. */
+    private val loadedSettings = CompletableDeferred<AppSettings>()
 
     init {
         viewModelScope.launch {
-            settingsRepository.migrateLegacyPromptsIfNeeded()
-            settingsRepository.settingsFlow.collectLatest { settings ->
-                _uiState.update {
-                    it.copy(
-                        settings = settings,
-                        settingsReady = true,
-                    )
+            try {
+                settingsRepository.migrateLegacyPromptsIfNeeded()
+                settingsRepository.settingsFlow.collect { settings ->
+                    _uiState.update {
+                        it.copy(
+                            settings = settings,
+                            settingsReady = true,
+                        )
+                    }
+                    if (!loadedSettings.isCompleted) {
+                        loadedSettings.complete(settings)
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e(PRESS_SCRIBE_LOG, "settings load failed", error)
+                if (!loadedSettings.isCompleted) {
+                    _uiState.update { it.copy(settingsReady = true) }
+                    loadedSettings.complete(_uiState.value.settings)
                 }
             }
         }
@@ -170,6 +187,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             emitMessage("Received ${uris.size} audio files. Using the first one.")
         }
 
+        Log.i(PRESS_SCRIBE_LOG, "share import requested count=${uris.size} autoTranscribe=true")
         enqueueOrStartImport(
             PendingImportRequest(
                 uri = uris.first(),
@@ -281,11 +299,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(isTranscribing = true) }
         transcriptionJob = viewModelScope.launch {
             try {
-                awaitSettingsReady()
+                // Share can arrive while UiState still holds the empty default settings.
+                // Wait for the DataStore snapshot before deciding the key is missing.
+                val settings = awaitLoadedSettings()
                 if (generation != transcriptionGeneration) {
                     return@launch
                 }
-                val transcript = transcribeImportedAudioWithRetry(importedAudio)
+                if (_uiState.value.importedAudio?.file?.absolutePath != targetPath) {
+                    return@launch
+                }
+                Log.i(
+                    PRESS_SCRIBE_LOG,
+                    "settings loaded before transcribe service=${settings.transcriptionService} " +
+                        "keyPresent=${settings.geminiApiKey.isNotBlank()} " +
+                        "welcome=${settings.welcomeCompleted}",
+                )
+                if (settings.transcriptionService == TranscriptionService.GEMINI &&
+                    settings.geminiApiKey.isBlank()
+                ) {
+                    Log.i(PRESS_SCRIBE_LOG, "transcription not started; Gemini key missing after settings load")
+                    emitMessage(GEMINI_KEY_MISSING_MESSAGE)
+                    return@launch
+                }
+                Log.i(PRESS_SCRIBE_LOG, "transcription starting after settings load")
+                val transcript = transcribeImportedAudioWithRetry(importedAudio, settings)
 
                 ensureActive()
                 if (generation != transcriptionGeneration) {
@@ -321,10 +358,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: Exception) {
                 if (generation == transcriptionGeneration) {
                     // Keep importedAudio as-is so the user can retry via Transcribe.
-                    emitMessage(
-                        "Transcription failed: ${error.message ?: error.javaClass.simpleName}. " +
-                            "Audio kept — tap Transcribe to retry.",
-                    )
+                    emitMessage(transcriptionFailureMessage(error))
                 }
             } finally {
                 if (generation == transcriptionGeneration) {
@@ -848,6 +882,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess { importedAudio ->
                 replaceImportedAudio(importedAudio)
                 _uiState.update { it.copy(isImportingAudio = false) }
+                Log.i(
+                    PRESS_SCRIBE_LOG,
+                    "audio imported name=${importedAudio.displayName} autoTranscribe=${request.autoTranscribe}",
+                )
                 if (request.autoTranscribe) {
                     transcribeImportedAudio()
                 } else {
@@ -910,13 +948,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun awaitSettingsReady() {
-        if (_uiState.value.settingsReady) {
-            return
-        }
-        _uiState.first { it.settingsReady }
+        awaitLoadedSettings()
     }
 
-    private suspend fun transcribeImportedAudioWithRetry(importedAudio: ImportedAudio): String {
+    /**
+     * Settings in [MainUiState] start empty. This returns the persisted snapshot, and if that
+     * snapshot has no Gemini key it waits briefly for a follow-up emission so a cold share does
+     * not fail before DataStore has finished publishing the saved key.
+     */
+    private suspend fun awaitLoadedSettings(): AppSettings {
+        val first = loadedSettings.await()
+        var chosen = settingsWithKeyPreferred(first)
+        if (chosen.transcriptionService == TranscriptionService.GEMINI && chosen.geminiApiKey.isBlank()) {
+            Log.i(PRESS_SCRIBE_LOG, "settings snapshot has no Gemini key; waiting for a loaded key")
+            val followUp = withTimeoutOrNull(SETTINGS_KEY_FOLLOW_UP_MS) {
+                settingsRepository.settingsFlow.first { it.geminiApiKey.isNotBlank() }
+            }
+            if (followUp != null) {
+                chosen = settingsWithKeyPreferred(followUp)
+                Log.i(PRESS_SCRIBE_LOG, "Gemini key became available after settings follow-up")
+            }
+        }
+        return chosen
+    }
+
+    private fun settingsWithKeyPreferred(snapshot: AppSettings): AppSettings {
+        if (!_uiState.value.settingsReady) {
+            return snapshot
+        }
+        val latest = _uiState.value.settings
+        if (snapshot.geminiApiKey.isNotBlank() && latest.geminiApiKey.isBlank()) {
+            return snapshot
+        }
+        return latest
+    }
+
+    private suspend fun transcribeImportedAudioWithRetry(
+        importedAudio: ImportedAudio,
+        initialSettings: AppSettings,
+    ): String {
         suspend fun transcribe(settings: AppSettings): String {
             return when (settings.transcriptionService) {
                 TranscriptionService.GEMINI -> {
@@ -940,7 +1010,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         return try {
-            transcribe(_uiState.value.settings)
+            transcribe(initialSettings)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -950,14 +1020,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!looksLikeMissingKey) {
                 throw error
             }
-            awaitSettingsReady()
-            delay(400)
-            val refreshed = _uiState.value.settings
-            if (refreshed.transcriptionService == TranscriptionService.GEMINI &&
+            val refreshed = awaitLoadedSettings()
+            val refreshedMissingKey = refreshed.transcriptionService == TranscriptionService.GEMINI &&
                 refreshed.geminiApiKey.isBlank()
-            ) {
+            val sameSettings = refreshed.geminiApiKey == initialSettings.geminiApiKey &&
+                refreshed.transcriptionService == initialSettings.transcriptionService
+            if (refreshedMissingKey || sameSettings) {
                 throw error
             }
+            Log.i(PRESS_SCRIBE_LOG, "retrying transcription after Gemini key became available")
             transcribe(refreshed)
         }
     }
@@ -1049,6 +1120,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun transcriptionFailureMessage(error: Throwable): String {
+        val detail = (error.message ?: error.javaClass.simpleName)
+            .trim()
+            .trimEnd('.', '…')
+            .trim()
+            .ifBlank { error.javaClass.simpleName }
+        return "Transcription failed: $detail. Audio kept — tap Transcribe to retry."
+    }
+
     private fun persist(block: suspend () -> Unit) {
         viewModelScope.launch {
             runCatching { block() }
@@ -1108,3 +1188,8 @@ private data class PendingImportRequest(
     val sourceLabel: String,
     val autoTranscribe: Boolean,
 )
+
+internal const val PRESS_SCRIBE_LOG = "PressScribe"
+private const val SETTINGS_KEY_FOLLOW_UP_MS = 1_500L
+private const val GEMINI_KEY_MISSING_MESSAGE =
+    "Transcription failed: Gemini API key is not configured. Audio kept — tap Transcribe to retry."
