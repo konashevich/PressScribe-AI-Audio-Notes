@@ -124,6 +124,7 @@ DEFAULT_SETTINGS = {
     "auto_save_notes": True,
     "listen_mode": None,  # Must be chosen in welcome or Settings
     "microphone_index": None, # None means default
+    "microphone_name": None, # Stable name; PortAudio indexes shift when devices appear
     "transcription_service": "Gemini", # "Gemini", "Google", "Local", or "Qwen 3 ASR Server"
     "whisper_model": "base", # "tiny", "base", "small", etc.
     "qwen_asr_url": default_qwen_asr_url(),
@@ -200,6 +201,13 @@ VALID_LISTEN_MODES = ("Click and Hold", "Click and Stick")
 
 # PortAudio overflow/underflow; skip the chunk instead of ending the take.
 _PA_OVERFLOW_ERRNOS = {-9981, -9988, "-9981", "-9988"}
+# Pa_Initialize returns this when a second thread enters while the first is still starting.
+_PA_RECURSIVE_INIT_ERRNOS = {-9971, "-9971"}
+# Mono open against a stereo-only device.
+_PA_BAD_CHANNEL_ERRNOS = {-9998, "-9998"}
+# ALSA plugin names that crash or re-enter PortAudio. "Default Source" is a real
+# Pulse/WASAPI endpoint and must stay selectable.
+_EXACT_META_INPUT_NAMES = {"default", "sysdefault", "pulse", "pipewire", "dmix", "jack"}
 MIN_LISTEN_SECONDS = 1.0
 # ~21ms at 48 kHz. Small enough that stop_event is noticed quickly when
 # the device is still delivering audio, without the PipeWire callback
@@ -245,13 +253,176 @@ _portaudio_lock = threading.Lock()
 _portaudio_host = None
 
 
+def _errno_is(error, codes):
+    errno = getattr(error, "errno", None)
+    return errno in codes or str(errno) in codes
+
+
 def get_portaudio_host():
-    """One process-wide PortAudio host. Never terminate it on the Listen path."""
+    """One process-wide PortAudio host. Never terminate it on the Listen path.
+
+    PortAudio aborts with -9971 if Pa_Initialize runs again while the first
+    call is still inside host-API setup. Retry that case; a later call sees
+    the finished host.
+    """
     global _portaudio_host
     with _portaudio_lock:
-        if _portaudio_host is None:
-            _portaudio_host = pyaudio.PyAudio()
-        return _portaudio_host
+        if _portaudio_host is not None:
+            return _portaudio_host
+        last_error = None
+        for attempt in range(8):
+            try:
+                _portaudio_host = pyaudio.PyAudio()
+                return _portaudio_host
+            except OSError as error:
+                last_error = error
+                if not _errno_is(error, _PA_RECURSIVE_INIT_ERRNOS):
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+        raise last_error
+
+
+def _input_name_usable(name):
+    """True for a real microphone. False for HDMI, loopback, and ALSA meta plugins."""
+    lower = (name or "").strip().lower()
+    if not lower:
+        return False
+    if lower in _EXACT_META_INPUT_NAMES:
+        return False
+    head = lower.split(":")[0].split(",")[0].strip()
+    if head in _EXACT_META_INPUT_NAMES:
+        return False
+    if any(word in lower for word in ("hdmi", "monitor", "rockchip")):
+        return False
+    return True
+
+
+def _preferred_host_api_types():
+    return (
+        getattr(pyaudio, "paPulseAudio", 16),
+        getattr(pyaudio, "paWASAPI", 13),
+        getattr(pyaudio, "paCoreAudio", 5),
+    )
+
+
+def _host_default_input(pa):
+    """OS default input on Pulse, WASAPI, or Core Audio. None when that device is unusable."""
+    preferred = set(_preferred_host_api_types())
+    try:
+        api_count = pa.get_host_api_count()
+    except Exception:
+        return None
+    for api_index in range(api_count):
+        try:
+            api = pa.get_host_api_info_by_index(api_index)
+        except Exception:
+            continue
+        if api.get("type") not in preferred:
+            continue
+        device_index = api.get("defaultInputDevice")
+        if device_index is None or int(device_index) < 0:
+            continue
+        try:
+            info = pa.get_device_info_by_index(int(device_index))
+        except Exception:
+            continue
+        if int(info.get("maxInputChannels") or 0) < 1:
+            continue
+        if not _input_name_usable(info.get("name")):
+            continue
+        return int(device_index), info.get("name")
+    return None
+
+
+def _score_input_name(name):
+    lower = (name or "").lower()
+    score = 0
+    if "usb" in lower:
+        score += 100
+    if "streamcam" in lower:
+        score += 200
+    if "webcam" in lower:
+        score += 50
+    if "logitech" in lower:
+        score += 50
+    if "microphone" in lower or "mic" in lower:
+        score += 180
+    return score
+
+
+def _iter_input_devices(pa):
+    try:
+        count = pa.get_device_count()
+    except Exception:
+        return
+    for index in range(count):
+        try:
+            info = pa.get_device_info_by_index(index)
+        except Exception:
+            continue
+        if int(info.get("maxInputChannels") or 0) > 0:
+            yield index, info
+
+
+def choose_input_device(pa, saved_index=None, saved_name=None):
+    """Pick a live input. A saved PortAudio index is kept only while that same device is still there."""
+    devices = list(_iter_input_devices(pa))
+    if saved_name:
+        for index, info in devices:
+            if info.get("name") == saved_name and _input_name_usable(info.get("name")):
+                return index, info.get("name")
+    if saved_index is not None:
+        try:
+            saved_index = int(saved_index)
+        except (TypeError, ValueError):
+            saved_index = None
+    if saved_index is not None and not saved_name:
+        for index, info in devices:
+            if index == saved_index and _input_name_usable(info.get("name")):
+                return index, info.get("name")
+    host_default = _host_default_input(pa)
+    if host_default is not None:
+        return host_default
+    best_index = None
+    best_name = None
+    best_score = None
+    for index, info in devices:
+        name = info.get("name")
+        if not _input_name_usable(name):
+            continue
+        score = _score_input_name(name)
+        if best_score is None or score > best_score:
+            best_score = score
+            best_index = index
+            best_name = name
+    if best_index is not None:
+        return best_index, best_name
+    return None, None
+
+
+def _pcm16_mono_bytes(data, channels):
+    """Downmix interleaved 16-bit PCM to mono. Capture duration math assumes one channel."""
+    if channels <= 1 or not data:
+        return data
+    usable = len(data) - (len(data) % (2 * channels))
+    if usable <= 0:
+        return b""
+    samples = array.array("h")
+    samples.frombytes(data[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if channels == 2:
+        mixed = _downmix_to_mono(samples, 2)
+    else:
+        frame_count = len(samples) // channels
+        mixed = array.array("h", [0]) * frame_count
+        for frame in range(frame_count):
+            base = frame * channels
+            total = 0
+            for _channel in range(channels):
+                total += samples[base + _channel]
+            mixed[frame] = int(total / channels)
+    return _pcm16_samples_to_wav_bytes(mixed)
 
 
 class MicrophoneCaptureSession:
@@ -272,6 +443,7 @@ class MicrophoneCaptureSession:
         self.frames = []
         self.sample_rate = None
         self.sample_width = None
+        self._capture_channels = 1
         self.error = None
         self.lost_error = None
         self.opened_at = None
@@ -381,21 +553,13 @@ class MicrophoneCaptureSession:
             stream = None
             try:
                 info = pa.get_device_info_by_index(self.device_index)
-                rate = self.sample_rate or int(info.get("defaultSampleRate") or 16000)
-                width = self.sample_width or pa.get_sample_size(pyaudio.paInt16)
-                stream = pa.open(
-                    format=pyaudio.paInt16,
-                    channels=1,
-                    rate=rate,
-                    input=True,
-                    input_device_index=self.device_index,
-                    frames_per_buffer=_MIC_FRAMES_PER_BUFFER,
-                )
-                self.sample_rate = rate
-                self.sample_width = width
+                stream = self._open_input_stream(pa, info)
                 self.opened_at = time.monotonic()
                 self._opened.set()
-                print(f"DEBUG: Microphone capture started at {rate} Hz.")
+                print(
+                    f"DEBUG: Microphone capture started at {self.sample_rate} Hz, "
+                    f"{self._capture_channels} ch ({info.get('name')})."
+                )
                 self._read_available(stream)
                 return
             except Exception as e:
@@ -410,6 +574,39 @@ class MicrophoneCaptureSession:
                 self._close_stream_quietly(stream)
         self.error = last_error or RuntimeError("device unavailable")
         self._opened.set()
+
+    def _open_input_stream(self, pa, info):
+        max_in = int(info.get("maxInputChannels") or 0)
+        if max_in < 1:
+            raise OSError(
+                f"Device {self.device_index} has no input channels ({info.get('name')})"
+            )
+        rate = self.sample_rate or int(info.get("defaultSampleRate") or 16000)
+        width = self.sample_width or pa.get_sample_size(pyaudio.paInt16)
+        channel_options = [1]
+        if max_in >= 2:
+            channel_options.append(2)
+        last_error = None
+        for channels in channel_options:
+            try:
+                stream = pa.open(
+                    format=pyaudio.paInt16,
+                    channels=channels,
+                    rate=rate,
+                    input=True,
+                    input_device_index=self.device_index,
+                    frames_per_buffer=_MIC_FRAMES_PER_BUFFER,
+                )
+            except Exception as error:
+                last_error = error
+                if channels != channel_options[-1] and _errno_is(error, _PA_BAD_CHANNEL_ERRNOS):
+                    continue
+                raise
+            self.sample_rate = rate
+            self.sample_width = width
+            self._capture_channels = channels
+            return stream
+        raise last_error or OSError("device unavailable")
 
     def _close_stream_quietly(self, stream):
         if stream is None:
@@ -452,6 +649,10 @@ class MicrophoneCaptureSession:
                 self.lost_error = str(read_error)
                 break
             if data:
+                if self._capture_channels > 1:
+                    data = _pcm16_mono_bytes(data, self._capture_channels)
+                if not data:
+                    continue
                 self._append(data)
                 last_append = time.monotonic()
                 got_any = True
@@ -1780,44 +1981,28 @@ class MainWindow(QMainWindow):
         mic_menu = settings_menu.addMenu("Microphone")
         self.mic_group = QActionGroup(self)
         
-        # Meta-devices/virtual devices to EXCLUDE (they cause crashes on Linux)
-        excluded_keywords = ['default', 'sysdefault', 'pipewire', 'dmix', 'pulse', 'jack', 'hdmi', 'rockchip']
-        
-        # List devices using pyaudio global device indices to catch ALL devices including USB
-        first_valid_index = None
+        # List devices using pyaudio global device indices to catch ALL devices including USB.
+        # ALSA plugin names (default, pipewire, pulse) stay hidden; the OS default input does not.
         try:
             p = get_portaudio_host()
             for i in range(p.get_device_count()):
                 device_info = p.get_device_info_by_index(i)
-                if device_info.get('maxInputChannels') > 0:
-                    name = device_info.get('name')
-                    
-                    # Skip problematic meta-devices and internal Rockchip HDMI inputs
-                    if any(kw in name.lower() for kw in excluded_keywords):
-                        continue
-                    
-                    idx = i
-                    action = QAction(f"{name}", self, checkable=True)
-                    action.setData(idx)
-                    action.triggered.connect(lambda checked, index=idx: self.set_microphone(index))
-                    self.mic_group.addAction(action)
-                    mic_menu.addAction(action)
-                    
-                    # Track the first valid device for auto-selection
-                    if first_valid_index is None:
-                        first_valid_index = idx
-            
-            # Auto-select using heuristics if nothing is set (or saved index is invalid)
-            if self.settings.get("microphone_index") is None:
-                best = self.get_best_microphone_index()
-                if best is not None:
-                    self.settings["microphone_index"] = best
-                    print(f"DEBUG: Auto-selected best microphone index {best}")
-                elif first_valid_index is not None:
-                    self.settings["microphone_index"] = first_valid_index
-                    print(f"DEBUG: Auto-selected first valid microphone index {first_valid_index}")
-                self.save_settings()
-                
+                if int(device_info.get('maxInputChannels') or 0) < 1:
+                    continue
+                name = device_info.get('name')
+                if not _input_name_usable(name):
+                    continue
+
+                idx = i
+                action = QAction(f"{name}", self, checkable=True)
+                action.setData(idx)
+                action.triggered.connect(lambda checked, index=idx: self.set_microphone(index))
+                self.mic_group.addAction(action)
+                mic_menu.addAction(action)
+
+            # Saved indexes go stale when HDMI devices appear or disappear.
+            self._selected_microphone_index()
+
         except Exception as e:
             print(f"Error listing microphones: {e}")
 
@@ -1903,8 +2088,37 @@ class MainWindow(QMainWindow):
 
     def set_microphone(self, index):
         self.settings["microphone_index"] = index
+        self.settings["microphone_name"] = None
+        try:
+            info = get_portaudio_host().get_device_info_by_index(index)
+            self.settings["microphone_name"] = info.get("name")
+        except Exception as error:
+            print(f"DEBUG: Could not store microphone name: {error}")
         self.save_settings()
         self.apply_settings()
+
+    def _selected_microphone_index(self):
+        """Return a live input index, replacing a saved index that no longer points at a microphone."""
+        try:
+            index, name = choose_input_device(
+                get_portaudio_host(),
+                self.settings.get("microphone_index"),
+                self.settings.get("microphone_name"),
+            )
+        except Exception as error:
+            print(f"DEBUG: Could not resolve microphone: {error}")
+            return None
+        if index is None:
+            return None
+        if (
+            index != self.settings.get("microphone_index")
+            or name != self.settings.get("microphone_name")
+        ):
+            self.settings["microphone_index"] = index
+            self.settings["microphone_name"] = name
+            self.save_settings()
+            print(f"DEBUG: Using microphone {index}: {name}")
+        return index
     
     def apply_settings(self):
         # Apply theme
@@ -2134,47 +2348,13 @@ class MainWindow(QMainWindow):
             json.dump(self.settings, f, indent=4)
 
     def get_best_microphone_index(self):
-        """Heuristics to find the best available microphone (e.g., USB) if default fails."""
+        """OS default input when it is a real microphone, otherwise the best USB/mic name."""
         try:
-            p = get_portaudio_host()
-            best_index = None
-            best_score = -500 # Set low starting score
-            
-            print("DEBUG: Scanning for microphones...")
-            for i in range(p.get_device_count()):
-                info = p.get_device_info_by_index(i)
-                if info.get('maxInputChannels') > 0:
-                    name = info.get('name', '')
-                    name_lower = name.lower()
-                    score = 0
-                    
-                    # Heuristics
-                    if "usb" in name_lower: score += 100
-                    if "streamcam" in name_lower: score += 200
-                    if "webcam" in name_lower: score += 50
-                    if "logitech" in name_lower: score += 50
-                    
-                    # Penalties for meta-devices and known silent inputs
-                    if "default" in name_lower: score -= 1000
-                    if "sysdefault" in name_lower: score -= 1000
-                    if "dmix" in name_lower: score -= 500
-                    if "pipewire" in name_lower: score -= 500
-                    if "hdmi" in name_lower: score -= 500
-                    if "rockchip" in name_lower and "hdmi" in name_lower: score -= 2000
-                    
-                    print(f"DEBUG: Scanned Device {i}: '{name}' | Score: {score}")
-                    
-                    if score > best_score:
-                        best_score = score
-                        best_index = i
-            
-            if best_index is not None and best_score > -500:
-                print(f"DEBUG: Result - Auto-selected index {best_index} (Score {best_score})")
-                return best_index
-            else:
-                print("DEBUG: Result - No suitable candidates found.")
+            index, name = choose_input_device(get_portaudio_host(), None, None)
+            print(f"DEBUG: Result - Auto-selected index {index} ({name})")
+            return index
         except Exception as e:
-             print(f"DEBUG: Error in smart mic selection: {e}")
+            print(f"DEBUG: Error in smart mic selection: {e}")
         return None
 
     def _is_button_spinning(self, button_name):
@@ -2347,7 +2527,7 @@ class MainWindow(QMainWindow):
         self.current_sample_rate = None
         self.current_sample_width = None
 
-        device_index = self.settings.get("microphone_index")
+        device_index = self._selected_microphone_index()
         session = self._new_capture_session(device_index)
         self._mic_session = session
         print(f"DEBUG: Starting background listener for audio accumulation. Device Index Setting: {device_index}")
